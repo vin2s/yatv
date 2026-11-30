@@ -304,6 +304,18 @@ pub fn parse_when_full(text: &str, now: i64, off: i64) -> Option<When> {
                 } * 3600);
                 take(1, &mut used);
             }
+            // «на сегодня / в завтра»: a preposition before a plain day word.
+            // Mark only the preposition used — the next loop step consumes the
+            // day word itself. Without this the «на» leaked into the task
+            // title («На сделать тренировку»).
+            "на" | "в" | "во"
+                if words.get(i + 1).is_some_and(|n| {
+                    n.starts_with("сегодня") || n.starts_with("завтра")
+                        || n.starts_with("послезавтра") || *n == "сейчас"
+                }) =>
+            {
+                take(1, &mut used);
+            }
             "на" if words.get(i + 1).is_some_and(|n| WEEKDAYS.iter().any(|d| n.starts_with(d))) => {
                 let next = words[i + 1];
                 let wd = WEEKDAYS.iter().position(|d| next.starts_with(d)).unwrap_or(0);
@@ -1474,6 +1486,17 @@ mod tests {
         let w = parse_when_full("оплатить интернет 12 марта", now, off + 0).unwrap();
         let (y, m, d) = civil(local(w.due, off).0);
         assert_eq!((y, m, d), (2027, 3, 12));
+        // «на сегодня» before the title: the preposition must not leak into it
+        // (was: «На сделать тренировку»).
+        let w = parse_when_full("на сегодня сделать тренировку", now, off).unwrap();
+        let (d, _) = local(w.due, off);
+        let (t, _) = local(now, off);
+        assert_eq!(d, t);
+        assert_eq!(w.title, "сделать тренировку");
+        let w = parse_when_full("в завтра позвонить маме", now, off).unwrap();
+        let (d, _) = local(w.due, off);
+        assert_eq!(d, t + 1);
+        assert_eq!(w.title, "позвонить маме");
     }
 
     #[test]
