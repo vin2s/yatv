@@ -24,7 +24,7 @@ mod update;
 
 use std::{path::PathBuf, sync::mpsc::{self, Receiver, Sender}, thread, time::Duration};
 
-pub const VERSION: &str = "0.2.10";
+pub const VERSION: &str = "0.2.11";
 pub const DEFAULT_PORT: u16 = 8766;
 
 /// Shared update checker (the panel and the background watcher use it).
@@ -147,7 +147,9 @@ fn controller(dir: PathBuf, rx: Receiver<Cmd>) {
             Cmd::Update(what, reply) => {
                 let answer = match what.as_str() {
                     "check" => match updates().check() {
-                        Ok(Some(r)) => format!("OK: доступна версия {} — {}", r.version, if r.notes.is_empty() { "обновление" } else { &r.notes }),
+                        // The notes go to the panel's «Что изменилось» block
+                        // (via /api/status), not here — saying them twice is noise.
+                        Ok(Some(r)) => format!("OK: доступна версия {}", r.version),
                         Ok(None) => format!("OK: последняя версия {}", VERSION),
                         Err(e) => format!("error: {e}"),
                     },

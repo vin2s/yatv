@@ -864,11 +864,11 @@ async function saveUpdateAuto() {
 function loadUpdate() {
   const u = (settings.update || {});
   $('update_auto').checked = settings.update_auto === true;
-  // «Что изменилось» is shown both when a version is available and when the
-  // current one is already installed.
-  $('updnotes').textContent = u.notes
+  // «Что изменилось» only when a new version is available; nothing extra
+  // when the current one is already the latest.
+  $('updnotes').textContent = (u.available && u.notes)
     ? 'Что изменилось:\n' + u.notes
-    : (u.available ? 'Описание обновления не получено (GitHub API недоступен).' : '');
+    : '';
   if (u.installing) { $('updstate').textContent = 'Идёт установка обновления…'; return; }
   if (u.error) { $('updstate').textContent = 'Ошибка: ' + u.error; return; }
   $('updstate').textContent = u.available
