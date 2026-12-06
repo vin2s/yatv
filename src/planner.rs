@@ -71,7 +71,7 @@ pub struct Plan {
     /// A deadline with a date only is at this minute of the day (1440 = none).
     pub due_time: u16,
     /// A daily morning brief at `brief_at`.
-    pub brief_on: bool,
+    pub brief_schedule_on: bool,
     pub brief_at: u16,
     /// "all" | "weekdays".
     pub brief_days: String,
@@ -79,7 +79,7 @@ pub struct Plan {
 
 impl Default for Plan {
     fn default() -> Self {
-        Plan { warn: 30, due_time: 18 * 60, brief_on: false, brief_at: 8 * 60, brief_days: "all".into() }
+        Plan { warn: 30, due_time: 18 * 60, brief_schedule_on: false, brief_at: 8 * 60, brief_days: "all".into() }
     }
 }
 
@@ -751,39 +751,6 @@ pub fn collect(from: i64, to: i64, off: i64) -> Vec<Item> {
     out
 }
 
-pub fn overdue(now: i64, off: i64) -> Vec<Item> {
-    let mut out: Vec<Item> = with(|l| {
-        l.iter()
-            .filter(|t| !t.done && !t.remind && t.due.is_some_and(|d| d < now))
-            .map(|t| Item {
-                kind: "task",
-                title: t.title.clone(),
-                at: t.due,
-                end: None,
-                all_day: false,
-                day: t.due.map(|d| local(d, off).0),
-                source: "local".into(),
-                id: t.id.to_string(),
-                list: String::new(),
-                priority: t.priority.clone(),
-            })
-            .collect()
-    });
-    let (today, _) = local(now, off);
-    for g in crate::calendar::google_tasks() {
-        let Some(d) = g.due_day else { continue };
-        let at = deadline_time(&format!("{} {}", g.title, g.notes)).map(|s| d * 86_400 + s - off);
-        if d < today || at.is_some_and(|a| a < now) {
-            out.push(Item {
-                kind: "task", title: g.title.clone(), at, end: None, all_day: false,
-                day: Some(d), source: "google".into(), id: g.id.clone(),
-                list: g.list.clone(), priority: "normal".into(),
-            });
-        }
-    }
-    out
-}
-
 pub fn undated() -> Vec<Item> {
     let mut out: Vec<Item> = with(|l| {
         l.iter()
@@ -840,20 +807,7 @@ pub fn agenda_text(ask: Ask, now: i64, off: i64) -> String {
                 // «Что нужно сделать» is about tasks, not the calendar.
                 .filter(|i| !matches!(ask, Ask::Todo(_)) || i.kind != "event")
                 .collect();
-            let late: Vec<Item> = if d == 0 { overdue(now, off).into_iter().filter(|i| i.day < Some(today) || tasks.iter().all(|t| t.id != i.id)).collect() } else { vec![] };
             let mut out = vec![day_head(day, today)];
-            let tk = |out: &mut Vec<String>| {
-                if tasks.is_empty() && late.is_empty() {
-                    out.push(if d == 0 { "Задач на сегодня нет".into() } else { "Задач нет".into() });
-                    return;
-                }
-                if !tasks.is_empty() {
-                    out.push(list_of(&tasks.iter().map(|t| t.spoken(off)).collect::<Vec<_>>(), 8));
-                }
-                if !late.is_empty() {
-                    out.push(format!("Просрочено: {}", list_of(&late.iter().map(|t| t.title.clone()).collect::<Vec<_>>(), 4)));
-                }
-            };
             match ask {
                 Ask::Schedule(_) => {
                     let timed: Vec<&Item> = tasks.iter().filter(|t| t.at.is_some()).copied().collect();
@@ -864,13 +818,17 @@ pub fn agenda_text(ask: Ask, now: i64, off: i64) -> String {
                     }
                 }
                 Ask::Todo(_) => {
-                    tk(&mut out);
+                    if tasks.is_empty() {
+                        out.push(if d == 0 { "Задач на сегодня нет".into() } else { "Задач нет".into() });
+                    } else {
+                        out.push(list_of(&tasks.iter().map(|t| t.spoken(off)).collect::<Vec<_>>(), 8));
+                    }
                 }
                 _ => {
-                    if tasks.is_empty() && late.is_empty() {
+                    if tasks.is_empty() {
                         out.push(if d == 0 { "Планов нет, день свободен".into() } else { "Планов нет".into() });
                     } else {
-                        tk(&mut out);
+                        out.push(list_of(&tasks.iter().map(|t| t.spoken(off)).collect::<Vec<_>>(), 8));
                     }
                 }
             }
@@ -892,20 +850,12 @@ pub fn agenda_text(ask: Ask, now: i64, off: i64) -> String {
             }
         }
         Ask::Deadlines => {
-            let late = overdue(now, off);
             let soon: Vec<Item> = collect(today, today + 8, off).into_iter().filter(|i| i.at.is_some_and(|a| a >= now)).collect();
-            if late.is_empty() && soon.is_empty() {
+            if soon.is_empty() {
                 return "На неделе сроков нет.".into();
             }
-            let mut parts = Vec::new();
-            if !late.is_empty() {
-                parts.push(format!("Просрочено: {}", list_of(&late.iter().map(|t| t.title.clone()).collect::<Vec<_>>(), 4)));
-            }
-            if !soon.is_empty() {
-                let lines: Vec<String> = soon.iter().map(|t| format!("{} — {}", day_word(t.day.unwrap_or(today), today), t.title)).collect();
-                parts.push(format!("Сроки: {}", list_of(&lines, 6)));
-            }
-            format!("{}.", parts.join(". "))
+            let lines: Vec<String> = soon.iter().map(|t| format!("{} — {}", day_word(t.day.unwrap_or(today), today), t.title)).collect();
+            format!("Сроки: {}.", list_of(&lines, 6))
         }
         Ask::NextWeek => {
             // Next Monday, not «today + 7».
@@ -971,9 +921,8 @@ pub fn agenda(day: Option<i64>) -> String {
 pub fn json() -> Value {
     let (now, off) = (now(), offset());
     let (today, _) = local(now, off);
-    let mut timeline: Vec<Value> = overdue(now, off).iter().map(|i| item_json(i, now, off, true)).collect();
-    timeline.extend(collect(today, today + 62, off).iter().map(|i| item_json(i, now, off, false)));
-    timeline.extend(undated().iter().map(|i| item_json(i, now, off, false)));
+    let mut timeline: Vec<Value> = collect(today, today + 62, off).iter().map(|i| item_json(i, now, off)).collect();
+    timeline.extend(undated().iter().map(|i| item_json(i, now, off)));
     let mut items: Vec<Task> = with(|l| l.clone());
     items.sort_by_key(|t| (t.done, t.due.unwrap_or(i64::MAX), t.id));
     json!({
@@ -981,7 +930,7 @@ pub fn json() -> Value {
         "offset_min": off / 60,
         "google": crate::calendar::google_on(),
         "plan": {
-            "warn": plan().warn, "due_time": plan().due_time, "brief_on": plan().brief_on,
+            "warn": plan().warn, "due_time": plan().due_time, "brief_schedule_on": plan().brief_schedule_on,
             "brief_at": plan().brief_at, "brief_days": plan().brief_days.clone(), "target": "local",
             "mode": "simple"
         },
@@ -990,13 +939,12 @@ pub fn json() -> Value {
         "tasks": items.iter().map(|t| {
             let mut v = serde_json::to_value(t).unwrap_or_default();
             v["when"] = t.due.map(|d| say_time(d, now, off)).into();
-            v["overdue"] = (!t.done && t.due.is_some_and(|d| d < now)).into();
             v
         }).collect::<Vec<_>>(),
     })
 }
 
-fn item_json(i: &Item, now: i64, off: i64, late: bool) -> Value {
+fn item_json(i: &Item, now: i64, off: i64) -> Value {
     let (today, _) = local(now, off);
     // A date without a time (e.g. a Google Task) has no `at`, but the
     // calendar still needs to place it on the right day.
@@ -1010,7 +958,7 @@ fn item_json(i: &Item, now: i64, off: i64, late: bool) -> Value {
         "date": i.day.map(day_date),
         "day_word": i.day.map(|d| day_word(d, today)),
         "time": i.at.filter(|_| !i.all_day).map(|a| hm(a, off)),
-        "overdue": late, "priority": i.priority,
+        "priority": i.priority,
     })
 }
 
@@ -1129,7 +1077,7 @@ pub fn voice(text: &str) -> Option<Voice> {
     if has(&["что у меня дальше", "что дальше по план", "что у меня следующ", "что следующее", "следующая встреча", "следующее событие", "куда мне дальше"]) {
         return Some(Voice::Ask(Ask::Next));
     }
-    if has(&["дедлайн", "какие сроки", "какие у меня сроки", "что горит", "что просрочено", "что я просрочил", "что я просрочила"]) {
+    if has(&["дедлайн", "какие сроки", "какие у меня сроки", "что горит"]) {
         return Some(Voice::Ask(Ask::Deadlines));
     }
     if has(&["следующую неделю", "на следующей неделе"]) {
@@ -1387,7 +1335,7 @@ fn warn_deadlines(n: i64, off: i64) {
 
 fn morning_brief(dir: &Path) {
     let p = plan();
-    if !p.brief_on {
+    if !p.brief_schedule_on {
         return;
     }
     let (n, off) = (now(), offset());
@@ -1523,5 +1471,16 @@ mod tests {
         assert!(matches!(voice("какие планы на следующую неделю"), Some(Voice::Ask(Ask::NextWeek))));
         assert!(matches!(voice("какие планы на неделю"), Some(Voice::Ask(Ask::Week))));
         assert_eq!(voice("найди фильм колобок"), None);
+    }
+
+    #[test]
+    fn overdue_tasks_are_not_spoken_in_plans() {
+        let now = days_from_civil(2026, 12, 6) * 86_400 + 10 * 3600;
+        let off = 5 * 3600;
+        let yesterday = now - 86_400;
+        add("старая задача", Some(yesterday), "", false, "", "normal");
+        let text = agenda_text(Ask::Plans(0), now, off);
+        assert!(!text.contains("Просрочено"), "{text}");
+        assert!(text.contains("Планов нет, день свободен"), "{text}");
     }
 }

@@ -145,13 +145,10 @@ pub fn set_phrases(list: Vec<(String, String, String)>) {
 /// The app phrase with the TV it belongs to: (package, TV name).
 pub fn phrase_for(text: &str) -> Option<(String, String)> {
     let key = crate::action::normalize_phrase(text);
-    let stem = |s: &str| -> String {
-        app_name_key(s).chars().take(2).collect()
-    };
-    let want = stem(&key);
+    let want = app_name_key(&key);
     PHRASES.lock().unwrap().iter().find(|(phrase, _, _)| {
         phrase == &key
-            || (!want.is_empty() && stem(phrase) == want)
+            || (!want.is_empty() && app_name_key(phrase) == want)
     })
     .map(|(_, pkg, tv)| (pkg.clone(), tv.clone()))
 }

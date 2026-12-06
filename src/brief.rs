@@ -1,7 +1,6 @@
-//! The morning brief: news from an RSS source, weather (Open-Meteo) and the
-//! day's plans, spoken one phrase at a time. Triggered by «Алиса, доброе утро».
-//! No keys: the news source is a plain RSS URL typed in the panel; the weather
-//! is Open-Meteo by the coordinates in the settings.
+//! The morning brief: news from an RSS source and the day's plans,
+//! spoken one phrase at a time. Triggered by the owner's chosen phrase.
+//! No keys: the news source is a plain RSS URL selected or typed in the panel.
 
 use std::time::Duration;
 
@@ -214,81 +213,7 @@ fn cut(t: &str, max: usize) -> String {
     head.rsplit_once(' ').map_or(head.clone(), |(a, _)| a.to_owned())
 }
 
-/// Current temperature in plain words from Open-Meteo (`temp`, `text`, `max`, `min`).
-pub fn weather_phrase(w: &serde_json::Value) -> Option<String> {
-    let deg = |v: &serde_json::Value| v.as_f64().map(|t| t.round() as i64).map(|t| if t > 0 { format!("+{t}") } else { t.to_string() });
-    let now = deg(&w["temp"])?;
-    let text = w["text"].as_str().unwrap_or("");
-    let mut s = if text.is_empty() { format!("Сейчас {now}.") } else { format!("Сейчас {now}, {text}.") };
-    if let (Some(max), Some(min)) = (deg(&w["max"]), deg(&w["min"])) {
-        s.push_str(&format!(" Днём до {max}, ночью до {min}."));
-    }
-    Some(s)
-}
-
-/// WMO weather codes in words.
-pub fn weather_words(code: i64) -> &'static str {
-    match code {
-        0 => "ясно", 1..=2 => "переменная облачность", 3 => "пасмурно",
-        45..=48 => "туман", 51..=57 => "морось", 61..=67 => "дождь",
-        71..=77 => "снег", 80..=82 => "ливень", 85..=86 => "снегопад",
-        95..=99 => "гроза", _ => "облачно",
-    }
-}
-
-/// Weather providers offered in the panel: key, name, API URL (city → URL).
-/// Russian providers with a public, keyless endpoint; Open-Meteo as fallback.
-pub const WEATHER_SOURCES: [(&str, &str); 5] = [
-    ("open-meteo", "Open-Meteo (без ключа, по координатам)"),
-    ("yandex", "Яндекс.Погода"),
-    ("gismeteo", "Гисметео"),
-    ("rp5", "RP5 (Расписаниепогоды)"),
-    ("custom", "Своя ссылка (JSON с полем temp)"),
-];
-
-/// The URL a provider needs. Yandex/Gismeteo/RP5 have no keyless public API:
-/// their entries work only when the owner typed a link in the weather URL field.
-pub fn weather_url_for(provider: &str, lat: f64, lon: f64) -> Option<String> {
-    match provider {
-        "open-meteo" => {
-            let (la, lo) = (lat.to_string(), lon.to_string());
-            Some(format!("https://api.open-meteo.com/v1/forecast?latitude={la}&longitude={lo}&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&forecast_days=1"))
-        }
-        "custom" | "" => None, // only the owner's URL
-        _ => None, // yandex/gismeteo/rp5 need the owner's URL
-    }
-}
-
-/// Fetches weather from the chosen provider's page or the owner's URL.
-/// The answer is a JSON with `temp` (custom links); Open-Meteo is normalized here.
-pub fn weather(provider: &str, lat: f64, lon: f64, custom_url: &str) -> Result<serde_json::Value, String> {
-    let agent = crate::google::agent().map_err(|e| e.to_string())?;
-    let v: serde_json::Value = if !custom_url.trim().is_empty() {
-        agent.get(custom_url.trim()).timeout(Duration::from_secs(15)).call()
-            .map_err(|e| format!("ваш источник погоды не ответил: {e}"))?
-            .into_json().map_err(|e| format!("не погодный JSON: {e}"))?
-    } else {
-        let url = weather_url_for(provider, lat, lon)
-            .ok_or("у этого провайдера нет открытого API — задайте свою ссылку на JSON с полем temp")?;
-        let v: serde_json::Value = agent.get(&url).timeout(Duration::from_secs(15)).call()
-            .map_err(|e| format!("сервис погоды не ответил: {e}"))?
-            .into_json().map_err(|e| e.to_string())?;
-        let code = v["current"]["weather_code"].as_i64().unwrap_or(-1);
-        serde_json::json!({
-            "temp": v["current"]["temperature_2m"].as_f64(),
-            "text": weather_words(code),
-            "max": v["daily"]["temperature_2m_max"][0].as_f64(),
-            "min": v["daily"]["temperature_2m_min"][0].as_f64(),
-        })
-    };
-    if v["temp"].as_f64().is_none() {
-        return Err("в ответе нет температуры (нужен JSON с полем temp)".into());
-    }
-    Ok(v)
-}
-
-/// Says everything, one phrase at a time; returns what was said (for the panel).
-/// Says news, weather and the day's plans, one phrase at a time. «стоп» or a
+/// Says news and the day's plans, one phrase at a time. «стоп» or a
 /// newer trigger phrase ends the running brief (its generation is over).
 pub fn run(s: &Settings) -> Vec<String> {
     // A new brief ends any previous one: only one brief speaks at a time.
@@ -315,18 +240,17 @@ fn block_order(s: &Settings) -> Vec<String> {
     let on = |k: &str| s.extra.get(k).and_then(|v| v.as_bool()).unwrap_or(true);
     let news_on = !s.extra.get("brief_news").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty();
     let raw = s.extra.get("brief_order").and_then(|v| v.as_str()).unwrap_or("");
-    let mut ids: Vec<String> = raw.split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect();
+    let mut ids: Vec<String> = raw.split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty() && x != "weather").collect();
     // Heal older saves where a disabled block was dropped from the order.
-    for id in ["weather", "plans", "news"] {
+    for id in ["plans", "news"] {
         if !ids.iter().any(|x| x == id) {
             ids.push(id.to_owned());
         }
     }
     ids.into_iter().filter(|id| match id.as_str() {
-        "weather" => on("brief_weather"),
         "plans" => on("brief_plans"),
         n if n == "news" || n.starts_with("news") => news_on,
-        _ => true,
+        _ => false,
     }).collect()
 }
 
@@ -345,18 +269,6 @@ fn run_inner(s: &Settings, my_gen: u64, said: &mut Vec<String>) -> Result<(), St
     // Build every block first, then speak them in the owner's order.
     let mut blocks: Vec<(String, Vec<String>)> = Vec::new();
 
-    let weather_url = s.extra.get("brief_weather_url").and_then(|v| v.as_str()).unwrap_or("");
-    let provider = s.extra.get("brief_weather_provider").and_then(|v| v.as_str()).unwrap_or("open-meteo");
-    // Weather is read from the chosen provider or the owner's URL.
-    if s.extra.get("brief_weather").and_then(|v| v.as_bool()).unwrap_or(true) && (!weather_url.trim().is_empty() || provider == "open-meteo") {
-        match weather(provider, 0.0, 0.0, weather_url) {
-            Ok(w) => if let Some(p) = weather_phrase(&w) { blocks.push(("weather".into(), vec![p])); },
-            Err(e) => {
-                eprintln!("brief: weather: {e}");
-                crate::log::add(&crate::state_dir(), "error", &format!("сводка: погода: {e}"));
-            },
-        }
-    }
     if s.extra.get("brief_plans").and_then(|v| v.as_bool()).unwrap_or(true) {
         blocks.push(("plans".into(), vec![planner::agenda(Some(0))]));
     }
@@ -433,9 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn weather_phrase_and_feed_url() {
-        let w = serde_json::json!({"temp": 8.2, "text": "пасмурно", "max": 9.1, "min": -1.4});
-        assert_eq!(weather_phrase(&w).as_deref(), Some("Сейчас +8, пасмурно. Днём до +9, ночью до -1."));
+    fn feed_url_works() {
         assert!(feed_url("kommersant").unwrap().contains("kommersant.ru"));
         assert!(feed_url("https://x.ru/rss").unwrap().contains("x.ru"));
         assert!(feed_url("").is_none());

@@ -24,7 +24,7 @@ mod update;
 
 use std::{path::PathBuf, sync::mpsc::{self, Receiver, Sender}, thread, time::Duration};
 
-pub const VERSION: &str = "0.2.11";
+pub const VERSION: &str = "0.2.12";
 pub const DEFAULT_PORT: u16 = 8766;
 
 /// Shared update checker (the panel and the background watcher use it).
@@ -64,7 +64,7 @@ fn main() {
     fsx::ensure_dir(&dir);
 
     let settings = settings::Settings::load(&dir);
-    planner::configure(true, settings.extra.get("tz_offset").and_then(|v| v.as_i64()).unwrap_or(180) as i32);
+    apply_planner_core(&settings);
     apply_planner(&settings);
     planner::run(&dir);
     apply_google(&settings);
@@ -129,7 +129,7 @@ fn controller(dir: PathBuf, rx: Receiver<Cmd>) {
                         Ok(v) => {
                             // Re-apply the in-memory state without a restart.
                             let s = settings::Settings::load(&dir);
-                            planner::configure(true, s.extra.get("tz_offset").and_then(|v| v.as_i64()).unwrap_or(180) as i32);
+                            apply_planner_core(&s);
                             apply_planner(&s);
                             apply_google(&s);
                             tv::set_phrases(s.phrase_list());
@@ -177,7 +177,7 @@ fn controller(dir: PathBuf, rx: Receiver<Cmd>) {
                 let current = settings::Settings::load(&dir);
                 if let Ok(s) = settings::Settings::from_patch(&current, &patch) {
                     let _ = s.save(&dir);
-                    planner::configure(true, s.extra.get("tz_offset").and_then(|v| v.as_i64()).unwrap_or(180) as i32);
+                    apply_planner_core(&s);
                     apply_planner(&s);
                     apply_google(&s);
                     tv::set_phrases(s.phrase_list());
@@ -230,7 +230,11 @@ fn controller(dir: PathBuf, rx: Receiver<Cmd>) {
                 // the умный дом on every speaker at once, and a yatv-owned copy
                 // would repeat the same words seconds later on this one only —
                 // both engines were firing on one phrase.
-                let plan_intent = planner::voice(&planner_text(&phrase));
+                let plan_intent = if planner::ENABLED.load(std::sync::atomic::Ordering::Acquire) {
+                    planner::voice(&planner_text(&phrase))
+                } else {
+                    None
+                };
                 let ours = !matches!(plan_intent, Some(planner::Voice::Remind(_)));
                 if let (true, Some(v)) = (ours, plan_intent) {
                     log::add(&dir, "action", &format!("план: {phrase:?}"));
@@ -346,12 +350,18 @@ fn controller(dir: PathBuf, rx: Receiver<Cmd>) {
     }
 }
 
+fn apply_planner_core(s: &settings::Settings) {
+    let enabled = s.extra.get("plan_enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let tz = s.extra.get("tz_offset").and_then(|v| v.as_i64()).unwrap_or(180) as i32;
+    planner::configure(enabled, tz);
+}
+
 fn apply_planner(s: &settings::Settings) {
     let defaults = planner::Plan::default();
     planner::configure_plan(planner::Plan {
         warn: s.extra.get("plan_warn").and_then(|v| v.as_u64()).map(|v| v.clamp(0, 240) as u16).unwrap_or(defaults.warn),
         due_time: s.extra.get("plan_due_time").and_then(|v| v.as_u64()).map(|v| v.clamp(0, 1440) as u16).unwrap_or(defaults.due_time),
-        brief_on: s.extra.get("brief_on").and_then(|v| v.as_bool()).unwrap_or(defaults.brief_on),
+        brief_schedule_on: s.extra.get("brief_schedule_on").and_then(|v| v.as_bool()).unwrap_or(defaults.brief_schedule_on),
         brief_at: s.extra.get("brief_at").and_then(|v| v.as_u64()).map(|v| v.clamp(0, 1439) as u16).unwrap_or(defaults.brief_at),
         brief_days: s.extra.get("brief_days").and_then(|v| v.as_str()).map(|v| if v == "weekdays" { "weekdays".into() } else { "all".into() }).unwrap_or(defaults.brief_days),
     });
@@ -402,38 +412,29 @@ pub fn classify_phrase(phrase: &str) -> serde_json::Value {
     if brief::is_trigger(phrase, &trigger) && brief_on {
         return serde_json::json!({
             "owner": "yatv", "route": "brief",
-            "detail": "запущена утренняя сводка (новости/погода/планы)",
+            "detail": "запущена сводка (новости/планы)",
         });
     }
-    let plan_intent = planner::voice(&said_text);
-    if plan_intent.is_some() {
-        if matches!(plan_intent, Some(planner::Voice::Remind(_))) {
+    if planner::ENABLED.load(std::sync::atomic::Ordering::Acquire) {
+        let plan_intent = planner::voice(&said_text);
+        if plan_intent.is_some() {
+            if matches!(plan_intent, Some(planner::Voice::Remind(_))) {
+                return serde_json::json!({
+                    "owner": "alice", "route": "remind",
+                    "detail": "напоминания остаются штатной Алисе",
+                });
+            }
             return serde_json::json!({
-                "owner": "alice", "route": "remind",
-                "detail": "напоминания остаются штатной Алисе",
+                "owner": "yatv", "route": "planner",
+                "detail": "планировщик: фраза из белого списка",
             });
         }
-        return serde_json::json!({
-            "owner": "yatv", "route": "planner",
-            "detail": "планировщик: фраза из белого списка",
-        });
     }
     let parsed = parse::parse(&said_text);
     if parsed.is_some() {
         return serde_json::json!({
             "owner": "yatv", "route": "tv",
             "detail": format!("команда ТВ: {:?}", parsed),
-        });
-    }
-    // A phrase explicitly configured in the panel is YATV's too.
-    let lower = said_text.to_lowercase();
-    let configured = s.phrases.iter().any(|p| {
-        p.phrase.to_lowercase().split([',', ';']).any(|v| !v.trim().is_empty() && lower.contains(v.trim()))
-    });
-    if configured {
-        return serde_json::json!({
-            "owner": "yatv", "route": "phrase",
-            "detail": "совпадает с фразой из настроек ТВ",
         });
     }
     serde_json::json!({
@@ -575,16 +576,10 @@ fn plan_dispatch(what: &str, rest: &str) -> String {
                 "json" => serde_json::json!({
                     "on": s.extra.get("brief_on").and_then(|v| v.as_bool()).unwrap_or(true),
                     "trigger": brief::trigger_from(&s),
-                    "weather_url": s.extra.get("brief_weather_url").and_then(|v| v.as_str()).unwrap_or(""),
-                    "weather_provider": s.extra.get("brief_weather_provider").and_then(|v| v.as_str()).unwrap_or("open-meteo"),
-                    "weather_sources": brief::WEATHER_SOURCES.iter().map(|(k, n)| serde_json::json!({"key": k, "name": n})).collect::<Vec<_>>(),
-                    "order": s.extra.get("brief_order").and_then(|v| v.as_str()).unwrap_or("weather,plans,news"),
+                    "order": s.extra.get("brief_order").and_then(|v| v.as_str()).unwrap_or("plans,news"),
                     "news": s.extra.get("brief_news").and_then(|v| v.as_str()).unwrap_or(""),
                     "news_count": s.extra.get("brief_news_count").and_then(|v| v.as_u64()).unwrap_or(5),
-                    "weather": s.extra.get("brief_weather").and_then(|v| v.as_bool()).unwrap_or(true),
                     "plans": s.extra.get("brief_plans").and_then(|v| v.as_bool()).unwrap_or(true),
-                    "lat": s.extra.get("brief_lat").and_then(|v| v.as_f64()),
-                    "lon": s.extra.get("brief_lon").and_then(|v| v.as_f64()),
                     "sources": brief::SOURCES.iter().map(|(k, n, _)| serde_json::json!({"key": k, "name": n})).collect::<Vec<_>>(),
                 }).to_string(),
                 _ => "usage: brief test | brief json".into(),
