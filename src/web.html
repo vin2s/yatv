@@ -188,7 +188,7 @@ ol li { margin:8px 0; }
     <input id="planwhen" autocomplete="off" placeholder="завтра в 9 (необязательно)" style="flex:0 1 200px" onkeydown="if(event.key==='Enter')planAdd()">
     <button onclick="planAdd()">Добавить</button>
   </div>
-  <p class="hint">В поле срока можно написать «завтра в 15:00», «12 марта в 10» — или оставить пустым.</p>
+  <p class="hint">В поле срока можно написать «завтра в 15:00», «12 марта в 10» — если оставить пустым, задача добавится на выбранный день.</p>
   <div class="msg" id="planmsg"></div>
   <details class="psect"><summary>Выполненные</summary><ul class="planlist" id="plandone"></ul></details>
 
@@ -781,8 +781,19 @@ function planRow(i) {
 }
 async function planAdd() {
   const title = $('plantitle').value.trim(); if (!title) { show('planmsg', 'error: введите задачу', true); return; }
-  const when = $('planwhen').value.trim();
-  const text = when ? title + ' ' + when : title;
+  let when = $('planwhen').value.trim();
+  if (!when) {
+    if (planMode === 'cal' && calSelected) {
+      const [sy, sm, sd] = calSelected.split('-').map(Number);
+      const months = ['января','февраля','марта','апреля','мая','июня','июля','августа','сентября','октября','ноября','декабря'];
+      when = sd + ' ' + months[sm - 1];
+    } else if (planView === 'tomorrow') {
+      when = 'завтра';
+    } else {
+      when = 'сегодня';
+    }
+  }
+  const text = title + ' ' + when;
   const r = await planCmd('say добавь задачу ' + text);
   show('planmsg', r, r.startsWith('error'));
   if (!r.startsWith('error')) { $('plantitle').value = ''; $('planwhen').value = ''; }

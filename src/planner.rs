@@ -799,7 +799,10 @@ pub fn agenda_text(ask: Ask, now: i64, off: i64) -> String {
     match ask {
         Ask::Plans(d) | Ask::Todo(d) | Ask::Schedule(d) => {
             let day = today + d;
-            let items = collect(day, day + 1, off);
+            let mut items = collect(day, day + 1, off);
+            if d == 0 && !matches!(ask, Ask::Schedule(_)) {
+                items.extend(undated());
+            }
             // «Сейчас» filters only timed items: an all-day event is the whole
             // day, and a dateless one has no moment to pass.
             let tasks: Vec<&Item> = items.iter()
@@ -1482,5 +1485,9 @@ mod tests {
         let text = agenda_text(Ask::Plans(0), now, off);
         assert!(!text.contains("Просрочено"), "{text}");
         assert!(text.contains("Планов нет, день свободен"), "{text}");
+        // An undated task IS spoken in today's plans.
+        add("сделать тренировку", None, "", false, "", "normal");
+        let text2 = agenda_text(Ask::Plans(0), now, off);
+        assert!(text2.contains("сделать тренировку"), "{text2}");
     }
 }
