@@ -325,14 +325,17 @@ ol li { margin:8px 0; }
 <h2>Обновление YATV</h2>
 <div class="card">
   <p class="hint" id="updstate">Проверка версии…</p>
-  <pre id="updnotes" style="white-space:pre-wrap;color:var(--dim);margin:8px 0 0;max-height:260px;overflow:auto"></pre>
   <div class="row">
     <button class="ghost" onclick="updateAction('check')">Проверить</button>
-    <button onclick="updateAction('install')">Установить обновление</button>
+    <button id="updinstall" onclick="updateAction('install')">Установить обновление</button>
+  </div>
+  <div class="msg" id="updmsg"></div>
+  <div id="updbox" class="itemcard" hidden>
+    <b id="updtitle" style="color:var(--accent)"></b>
+    <pre id="updnotes" style="white-space:pre-wrap;color:var(--ink);margin:6px 0 0;max-height:260px;overflow:auto;font:inherit;font-size:13px"></pre>
   </div>
   <label class="switch"><input type="checkbox" id="update_auto" onchange="saveUpdateAuto()"><span><b>Устанавливать автоматически</b>
     <small>Колонка сама поставит новую версию, когда она появится.</small></span></label>
-  <div class="msg" id="updmsg"></div>
 </div>
 </div><!-- /tab-test -->
 
@@ -926,9 +929,16 @@ async function importConfig(input) {
 async function updateAction(what) {
   show('updmsg', what === 'check' ? 'Проверяю…' : 'Устанавливаю…');
   const r = await post('/api/update', what);
-  show('updmsg', r, r.startsWith('error'));
   settings = await (await fetch('/api/status')).json();
   loadUpdate();
+  const u = (settings.update || {});
+  if (r.startsWith('error')) {
+    show('updmsg', r, true);
+  } else if (what === 'check' && u.available) {
+    show('updmsg', '');
+  } else {
+    show('updmsg', r);
+  }
 }
 async function saveUpdateAuto() {
   const r = await postJSON('/api/settings', { update_auto: $('update_auto').checked });
@@ -937,12 +947,20 @@ async function saveUpdateAuto() {
 function loadUpdate() {
   const u = (settings.update || {});
   $('update_auto').checked = settings.update_auto === true;
-  $('updnotes').textContent = (u.available && u.notes) ? 'Что изменилось:\n' + u.notes : '';
+  if (u.available) {
+    $('updbox').hidden = false;
+    $('updtitle').textContent = 'Доступна новая версия ' + u.latest + ' (сейчас ' + u.current + ')';
+    $('updnotes').textContent = (u.notes || '').trim() || 'Нажмите «Установить обновление».';
+  } else {
+    $('updbox').hidden = true;
+    $('updtitle').textContent = '';
+    $('updnotes').textContent = '';
+  }
   if (u.installing) { $('updstate').textContent = 'Идёт установка обновления…'; return; }
   if (u.error) { $('updstate').textContent = 'Ошибка: ' + u.error; return; }
   $('updstate').textContent = u.available
-    ? 'Доступна версия ' + u.latest + ' (сейчас ' + u.current + '). Нажмите «Установить обновление»'
-    : 'Версия ' + u.current + ' — актуальна.' + (u.state ? ' ' + u.state : '');
+    ? 'Текущая версия: ' + u.current + ' — доступно обновление ' + u.latest
+    : 'Текущая версия: ' + u.current + ' — актуальна.' + (u.state ? ' ' + u.state : '');
 }
 async function debugPhrase() {
   const phrase = $('dbgphrase').value.trim();

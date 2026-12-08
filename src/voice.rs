@@ -259,13 +259,19 @@ pub fn say(text: String) {
 }
 
 /// Says it and returns when she is done — for a sequence of brief phrases.
-pub fn say_wait(text: &str) {
-    if let Err(e) = speak(text) {
-        eprintln!("say: {text:?}: {e}");
+/// Returns `false` if playback was interrupted (user said «стоп» or «Алиса…»).
+pub fn say_wait(text: &str) -> bool {
+    match speak(text) {
+        Ok(completed) => completed,
+        Err(e) => {
+            eprintln!("say: {text:?}: {e}");
+            false
+        }
     }
 }
 
-fn speak(text: &str) -> io::Result<()> {
+/// Returns `Ok(true)` if TTS finished naturally, `Ok(false)` if interrupted.
+fn speak(text: &str) -> io::Result<bool> {
     let address: SocketAddr = ADDRESS.parse().expect("address");
     let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
     socket.set_read_timeout(Some(Duration::from_secs(15)))?;
@@ -291,6 +297,11 @@ fn speak(text: &str) -> io::Result<()> {
     // As on other controllers: wait for Alice's TTS state — 2 = speaking, then 0/6 = done.
     // If the firmware sends no state, the 5 s read timeout is the fallback.
     let mut speaking = false;
+    let mut spoke_at = std::time::Instant::now();
+    let chars = text.chars().count() as u64;
+    // Long news items take ~55-75 ms/char; stopping way earlier means the user
+    // interrupted TTS with local «стоп» (which sends no ASR text frame).
+    let min_natural_ms = if chars >= 40 { chars * 25 } else { 0 };
     while started.elapsed() < Duration::from_secs(30) {
         let mut len = [0u8; 4];
         match socket.read_exact(&mut len) {
@@ -298,17 +309,17 @@ fn speak(text: &str) -> io::Result<()> {
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
                 // Some firmwares never send any TTS state. A timeout is not a
                 // failure; keep the socket open for the estimated speaking time.
-                let takes = Duration::from_millis(1000 + text.chars().count() as u64 * 1000 / 13);
+                let takes = Duration::from_millis(1000 + chars * 1000 / 13);
                 if let Some(left) = takes.checked_sub(started.elapsed()) {
                     thread::sleep(left);
                 }
-                return Ok(());
+                return Ok(true);
             }
             Err(e) => return Err(e),
         }
         let n = u32::from_le_bytes(len) as usize;
         if n == 0 || n > MAX_FRAME {
-            return Ok(());
+            return Ok(true);
         }
         data.resize(n, 0);
         socket.read_exact(&mut data)?;
@@ -316,29 +327,41 @@ fn speak(text: &str) -> io::Result<()> {
             let state = bytes(&data, 252).unwrap_or_default();
             match number(state, 1) {
                 Some(2) => {
-                    speaking = true;
+                    if !speaking {
+                        speaking = true;
+                        spoke_at = std::time::Instant::now();
+                    }
                     let _ = socket.set_read_timeout(Some(Duration::from_secs(15)));
                 }
-                Some(0 | 6) if speaking => return Ok(()),
+                // User woke Alice («Алиса, стоп» / any command) mid-sentence.
+                Some(1) if speaking => return Ok(false),
+                Some(0 | 6) if speaking => {
+                    let dur_ms = spoke_at.elapsed().as_millis() as u64;
+                    return Ok(dur_ms >= min_natural_ms);
+                }
                 _ => {}
             }
             // The TTS events are also delivered in field 18 of the same state
-            // frame: 6 = started, 1 = completed, 4 = error. Some firmware
-            // versions only send these and never change field 1.
+            // frame: 6 = started, 1 = completed, 2/3/5 = cancelled/interrupted,
+            // 4 = error. Some firmware versions only send these.
             if let Some(event) = bytes(state, 18) {
                 match number(event, 1) {
                     Some(6) => {
-                        speaking = true;
+                        if !speaking {
+                            speaking = true;
+                            spoke_at = std::time::Instant::now();
+                        }
                         let _ = socket.set_read_timeout(Some(Duration::from_secs(15)));
                     }
-                    Some(1) if speaking => return Ok(()),
+                    Some(1) if speaking => return Ok(true),
+                    Some(2 | 3 | 5) if speaking => return Ok(false),
                     Some(4) => return Err(io::Error::other("Алиса сообщила об ошибке TTS")),
                     _ => {}
                 }
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

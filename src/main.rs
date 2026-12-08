@@ -24,7 +24,7 @@ mod update;
 
 use std::{path::PathBuf, sync::mpsc::{self, Receiver, Sender}, thread, time::Duration};
 
-pub const VERSION: &str = "0.2.13";
+pub const VERSION: &str = "0.2.14";
 pub const DEFAULT_PORT: u16 = 8766;
 
 /// Shared update checker (the panel and the background watcher use it).
@@ -198,9 +198,10 @@ fn controller(dir: PathBuf, rx: Receiver<Cmd>) {
                 // When it is, we end our own reading — otherwise we must NOT
                 // cancel her: her backend is what stops her own music.
                 let said_text = planner_text(&phrase);
-                if ["стоп", "стоп сводка", "останови сводку", "хватит"].contains(&said_text.as_str()) {
+                if ["стоп", "стоп сводка", "останови сводку", "хватит", "выключи новости", "отмена"].contains(&said_text.as_str()) {
                     if brief::is_active() {
                         brief::request_stop();
+                        voice::cancel_alice();
                         log::add(&dir, "info", "сводка: остановлена фразой «стоп»");
                         let _ = reply.send("OK: сводка остановлена".to_owned());
                         continue;
@@ -400,7 +401,7 @@ pub fn classify_phrase(phrase: &str) -> serde_json::Value {
     let brief_on = s.extra.get("brief_on").and_then(|v| v.as_bool()).unwrap_or(true);
     let said_text = planner_text(phrase);
 
-    let stop = ["стоп", "стоп сводка", "останови сводку", "хватит"].contains(&said_text.as_str());
+    let stop = ["стоп", "стоп сводка", "останови сводку", "хватит", "выключи новости", "отмена"].contains(&said_text.as_str());
     if stop {
         return serde_json::json!({
             "owner": if brief::is_active() { "yatv" } else { "alice" },

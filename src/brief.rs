@@ -261,7 +261,12 @@ fn run_inner(s: &Settings, my_gen: u64, said: &mut Vec<String>) -> Result<(), St
             crate::log::add(&crate::state_dir(), "info", "сводка: остановлена фразой «стоп»");
             return false;
         }
-        voice::say_wait(&text);
+        let finished = voice::say_wait(&text);
+        if !finished || current_generation() != my_gen {
+            request_stop();
+            crate::log::add(&crate::state_dir(), "info", "сводка: прервана во время чтения");
+            return false;
+        }
         said.push(text.clone());
         crate::log::add(&crate::state_dir(), "phrase", &format!("сводка: {text}"));
         true
