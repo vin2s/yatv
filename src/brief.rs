@@ -17,15 +17,24 @@ static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// the running brief sees its own generation is over and quits. A new brief
 /// takes the fresh generation, so an old leftover stop can never kill it.
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STOPPED_BY_USER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_START_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// «Стоп» (or a new brief replacing the old one) ends the current brief.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// «Стоп» ends the current brief.
 pub fn request_stop() -> bool {
+    STOPPED_BY_USER.store(true, std::sync::atomic::Ordering::Release);
     let before = GENERATION.load(std::sync::atomic::Ordering::Acquire);
     GENERATION.store(before + 1, std::sync::atomic::Ordering::Release);
     before > 0
 }
 
-fn current_generation() -> u64 {
+pub fn current_generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
@@ -216,8 +225,20 @@ fn cut(t: &str, max: usize) -> String {
 /// Says news and the day's plans, one phrase at a time. «стоп» or a
 /// newer trigger phrase ends the running brief (its generation is over).
 pub fn run(s: &Settings) -> Vec<String> {
+    // Ignore accidental double-triggers within 4 seconds while a brief is already running.
+    let now = now_secs();
+    let prev_start = LAST_START_SECS.load(std::sync::atomic::Ordering::Acquire);
+    if is_active() && now.saturating_sub(prev_start) < 4 {
+        return Vec::new();
+    }
+    LAST_START_SECS.store(now, std::sync::atomic::Ordering::Release);
+    let was_active = is_active();
+    STOPPED_BY_USER.store(false, std::sync::atomic::Ordering::Release);
     // A new brief ends any previous one: only one brief speaks at a time.
     let my_gen = GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    if was_active {
+        voice::cancel_alice();
+    }
     RUNNING.store(true, std::sync::atomic::Ordering::Release);
     let mut said = Vec::new();
     crate::log::add(&crate::state_dir(), "info", "сводка: началась");
@@ -226,8 +247,8 @@ pub fn run(s: &Settings) -> Vec<String> {
         eprintln!("brief: {e}");
         crate::log::add(&crate::state_dir(), "error", &format!("сводка: {e}"));
     }
-    RUNNING.store(false, std::sync::atomic::Ordering::Release);
     if current_generation() == my_gen {
+        RUNNING.store(false, std::sync::atomic::Ordering::Release);
         crate::log::add(&crate::state_dir(), "info", &format!("сводка: сказано {} фраз", said.len()));
     }
     said
@@ -258,12 +279,20 @@ fn run_inner(s: &Settings, my_gen: u64, said: &mut Vec<String>) -> Result<(), St
     let mut say = |text: String| -> bool {
         // My generation is over: «стоп» said or a newer brief started.
         if current_generation() != my_gen {
-            crate::log::add(&crate::state_dir(), "info", "сводка: остановлена фразой «стоп»");
+            let reason = if STOPPED_BY_USER.load(std::sync::atomic::Ordering::Acquire) {
+                "сводка: остановлена фразой «стоп»"
+            } else {
+                "сводка: заменена новым запуском"
+            };
+            crate::log::add(&crate::state_dir(), "info", reason);
             return false;
         }
-        let finished = voice::say_wait(&text);
+        let finished = voice::say_wait_gen(&text, my_gen);
         if !finished || current_generation() != my_gen {
-            request_stop();
+            if current_generation() == my_gen {
+                request_stop();
+            }
+            RUNNING.store(false, std::sync::atomic::Ordering::Release);
             crate::log::add(&crate::state_dir(), "info", "сводка: прервана во время чтения");
             return false;
         }
