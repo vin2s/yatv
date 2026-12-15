@@ -1,6 +1,6 @@
 [package]
 name = "yatv"
-version = "0.2.16"
+version = "0.2.17"
 edition = "2021"
 license = "MIT"
 description = "Standalone Android TV voice controller for Yandex Station"

@@ -4,11 +4,12 @@
 
 use std::{
     collections::VecDeque,
-    io::{self, Read, Write},
+    fs::File,
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::{SocketAddr, TcpStream},
-    sync::mpsc::Sender,
+    sync::{mpsc::Sender, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{action::normalize, Cmd};
@@ -40,7 +41,88 @@ pub fn split_tv_hint(text: &str) -> (String, String) {
     (head.to_owned(), format!("на {tail}"))
 }
 
+static LAST_DISPATCHED: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+fn dispatch_phrase(raw: &str, tx: &Sender<Cmd>, source: &str) {
+    let full = normalize(raw);
+    if full.is_empty() {
+        return;
+    }
+    // Deduplicate across 9875 IPC and maind.log (both fire on firmware <=1.376).
+    {
+        let mut guard = LAST_DISPATCHED.lock().unwrap();
+        if let Some((ref prev, at)) = *guard {
+            if prev == &full && at.elapsed() < Duration::from_millis(2500) {
+                return;
+            }
+        }
+        *guard = Some((full.clone(), Instant::now()));
+    }
+    eprintln!("voice({source}): phrase {full:?}");
+    let lower = full.to_lowercase();
+    let is_plan = lower.contains("планы") || lower.contains("задач") || lower.contains("дела")
+        || lower.contains("расписан") || lower.contains("напомни") || lower.contains("добавь")
+        || lower.contains("дедлайн") || lower.contains("срок") || lower.contains("календар");
+    let (phrase, tv_hint) = if is_plan { (full.clone(), String::new()) } else { split_tv_hint(&full) };
+    if phrase.is_empty() {
+        return;
+    }
+    let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+    let _ = tx.send(Cmd::Phrase(phrase, tv_hint, reply_tx));
+}
+
+fn extract_maind_phrase(line: &str) -> Option<&str> {
+    let marker = "onAliceStateChanged: BUSY, recognizedPhrase='";
+    let at = line.find(marker)?;
+    let rest = &line[at + marker.len()..];
+    let end = rest.find('\'')?;
+    let phrase = rest[..end].trim();
+    if phrase.is_empty() || phrase.len() > 512 { None } else { Some(phrase) }
+}
+
+fn watch_maind_log(tx: Sender<Cmd>) {
+    const PATH: &str = "/data/quasar/daemons_logs/maind.log";
+    thread::spawn(move || {
+        let mut pos: u64 = 0;
+        let mut initialized = false;
+        loop {
+            match File::open(PATH) {
+                Ok(mut f) => {
+                    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    if !initialized {
+                        pos = len;
+                        initialized = true;
+                    } else if len < pos {
+                        // Log rotated (maind.log rotates at ~110 KB).
+                        pos = 0;
+                    }
+                    if len > pos && f.seek(SeekFrom::Start(pos)).is_ok() {
+                        let mut reader = BufReader::new(f);
+                        let mut line = String::new();
+                        while let Ok(n) = reader.read_line(&mut line) {
+                            if n == 0 {
+                                break;
+                            }
+                            pos += n as u64;
+                            if let Some(phrase) = extract_maind_phrase(&line) {
+                                dispatch_phrase(phrase, &tx, "log");
+                            }
+                            line.clear();
+                        }
+                    }
+                }
+                Err(_) => {
+                    initialized = false;
+                    pos = 0;
+                }
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+    });
+}
+
 pub fn watch(tx: Sender<Cmd>) {
+    watch_maind_log(tx.clone());
     thread::spawn(move || {
         let address: SocketAddr = ADDRESS.parse().expect("address");
         loop {
@@ -225,24 +307,7 @@ fn read_frames(
         if seen.len() > 64 {
             seen.pop_front();
         }
-        let full = normalize(&phrase);
-        if full.is_empty() {
-            continue;
-        }
-        eprintln!("voice: phrase {full:?}");
-        // A TV mentioned at the end: «… на втором этаже». The controller
-        // resolves it against the configured TV names; here we just pass it.
-        // Planner phrases keep «на завтра / на сегодня» — that is a day, not a TV.
-        let lower = full.to_lowercase();
-        let is_plan = lower.contains("планы") || lower.contains("задач") || lower.contains("дела")
-            || lower.contains("расписан") || lower.contains("напомни") || lower.contains("добавь")
-            || lower.contains("дедлайн") || lower.contains("срок") || lower.contains("календар");
-        let (phrase, tv_hint) = if is_plan { (full.clone(), String::new()) } else { split_tv_hint(&full) };
-        if phrase.is_empty() {
-            continue;
-        }
-        let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
-        let _ = tx.send(Cmd::Phrase(phrase, tv_hint, reply_tx));
+        dispatch_phrase(&phrase, tx, "ipc");
     }
 }
 
